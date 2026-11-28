@@ -1,12 +1,13 @@
 name: Terraform Apply
 
 on:
+  # Only Terraform changes apply. A change only under ansible/ runs
+  # ansible-apply.yml, which runs the playbook without terraform apply.
   push:
     branches:
       - main
     paths:
       - "terraform/**"
-      - "ansible/**"
 
   workflow_dispatch:
 
@@ -69,11 +70,13 @@ jobs:
       - name: Terraform apply
         env:
           PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
-          PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_API_TOKEN }}
+          # Write token: a secret of the homelab environment, which only jobs
+          # from main receive.
+          PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_APPLY_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
         run: |
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
-          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_API_TOKEN}"
+          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_APPLY_TOKEN in the homelab environment}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
           terraform apply -input=false -no-color -lock-timeout=5m -auto-approve
 

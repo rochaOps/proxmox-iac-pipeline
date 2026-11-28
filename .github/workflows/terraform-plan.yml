@@ -67,11 +67,13 @@ jobs:
       - name: Terraform plan
         env:
           PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
-          PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_API_TOKEN }}
+          # Read-only token: this job runs code from the pull request. The write
+          # token lives in the homelab environment, which only accepts main.
+          PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_PLAN_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
         run: |
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
-          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_API_TOKEN}"
+          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_PLAN_TOKEN}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
           terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
 

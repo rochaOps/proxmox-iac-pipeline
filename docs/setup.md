@@ -91,7 +91,18 @@ pveum user token add terraform@pve tf --privsep 0
 
 `VM.GuestAgent.Audit` lets Terraform read the VM addresses through the guest agent. On an existing role it can be added without dropping the others with `pveum role modify TerraformProv -privs "VM.GuestAgent.Audit" -append 1`.
 
-The token secret is shown only once. It is kept in a password manager (Vaultwarden) and in the `PROXMOX_VE_API_TOKEN` GitHub secret, never in the repository.
+The `tf` token is the write token, and only jobs from `main` receive it, through the `homelab` environment. Pull request plans run code from the pull request, so they use a second, read-only token. With privilege separation (`-privsep 1`), the token is limited to its own ACL, and a token's permissions never exceed those of its user:
+
+```sh
+pveum role add TerraformPlan -privs "Datastore.Audit Sys.Audit VM.Audit VM.GuestAgent.Audit"
+pveum user token add terraform@pve plan -privsep 1 -comment "terraform plan, read-only"
+pveum acl modify / -token 'terraform@pve!plan' -role TerraformPlan
+pveum user token permissions terraform@pve plan
+```
+
+These four privileges cover the plan's refresh, including reading the guest agent of a running VM. If a plan ever fails with a 403 for a missing read privilege, it can be added without dropping the others with `pveum role modify TerraformPlan -privs "<privilege>" -append 1`.
+
+Token secrets are shown only once. They are kept in a password manager (Vaultwarden) and in GitHub (`PROXMOX_VE_PLAN_TOKEN` at repository level, `PROXMOX_VE_APPLY_TOKEN` in the `homelab` environment), never in the repository.
 
 ### Cloud-init template (ID 9000)
 
@@ -111,7 +122,7 @@ qm template 9000
 
 - The agent goes into the image, not into a cloud-init snippet, so the provider never needs SSH access to the Proxmox host.
 - `--truncate /etc/machine-id` makes each clone generate its own machine ID on first boot; with a shared one, clones can compete for the same DHCP lease.
-- With the agent running, Terraform receives the VM addresses (`ipv4_addresses`): the first entry is the loopback, the second the network device. The module filters out `127.*`.
+- With the agent running, Terraform receives the VM's interfaces as parallel lists (`mac_addresses`, `ipv4_addresses`); the module uses the MAC of the network device it created to pick the right address.
 
 User, SSH keys, CPU, memory and disk size are set by Terraform on each clone.
 

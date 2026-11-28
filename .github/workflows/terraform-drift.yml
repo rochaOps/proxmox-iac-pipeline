@@ -1,0 +1,100 @@
+name: Terraform Drift
+
+on:
+  schedule:
+    # Every day at 06:17 in Tokyo (21:17 UTC).
+    - cron: "17 21 * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+# Its own group: a drift check never cancels a pending apply. There is a
+# single runner, so jobs queue up, and the state lock covers the rest.
+concurrency:
+  group: terraform-drift
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: terraform/environments/lab
+
+env:
+  TF_IN_AUTOMATION: "true"
+  AWS_REGION: ap-northeast-1
+
+jobs:
+  terraform-drift:
+    name: Terraform drift check
+    runs-on: [self-hosted, homelab]
+    timeout-minutes: 20
+
+    # Runs only in the repository that has the self-hosted runner attached.
+    if: vars.HOMELAB_RUNNER_ENABLED == 'true'
+
+    # This job only plans, but the role that trusts jobs from main is the apply
+    # role, and it requires the homelab environment.
+    environment: homelab
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: "arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/homelab-github-apply"
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: homelab-drift-${{ github.run_id }}
+          allowed-account-ids: "${{ vars.AWS_ACCOUNT_ID }}"
+
+      - name: Terraform init
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+        run: |
+          : "${TF_STATE_BUCKET:?Set GitHub Variable TF_STATE_BUCKET}"
+          : "${TF_STATE_KEY:?Set GitHub Variable TF_STATE_KEY}"
+          terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="encrypt=true"
+
+      # -detailed-exitcode: 0 = no changes, 1 = error, 2 = the infrastructure
+      # differs from main. Drift fails the job, so GitHub reports the failure.
+      - name: Terraform plan
+        env:
+          PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
+          # Plan only: the read-only token is enough.
+          PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_PLAN_TOKEN }}
+          TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+        run: |
+          : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
+          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_PLAN_TOKEN}"
+          : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
+          set +e
+          terraform plan -input=false -no-color -lock-timeout=10m -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          case "$code" in
+            0)
+              echo "No drift: the infrastructure matches main." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            2)
+              {
+                echo '### Drift detected'
+                echo 'The infrastructure differs from main. Bring the change into the code through a pull request, or run Terraform Apply to revert it.'
+                echo '```'
+                terraform show -no-color tfplan
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Drift detected: the infrastructure differs from main. See the job summary."
+              exit 1
+              ;;
+            *)
+              exit "$code"
+              ;;
+          esac
+
+      - name: Remove plan file
+        if: always()
+        run: rm -f tfplan
