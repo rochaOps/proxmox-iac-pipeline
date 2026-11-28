@@ -1,0 +1,10 @@
+---
+baseline_timezone: Asia/Tokyo
+
+baseline_packages:
+  - ca-certificates
+  - curl
+  - git
+  - htop
+  - tmux
+  - vim

@@ -1,0 +1,7 @@
+# Copy to backend.local.tfbackend (ignored by Git) to run terraform init
+# outside CI, with an AWS profile that can access the state bucket:
+#   terraform init -backend-config=backend.local.tfbackend
+bucket  = "tf-state-<account_id>"
+key     = "homelab/lab/terraform.tfstate"
+encrypt = true
+profile = "<profile>"

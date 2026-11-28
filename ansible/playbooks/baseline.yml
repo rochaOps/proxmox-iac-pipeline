@@ -1,0 +1,24 @@
+---
+- name: Baseline for the lab VMs
+  hosts: lab
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: Wait for SSH to respond
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    # rc 2 = finished with recoverable errors (warnings, deprecated settings);
+    # only 1 means a real failure.
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      register: baseline_cloud_init
+      changed_when: false
+      failed_when: baseline_cloud_init.rc not in [0, 2]
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+  roles:
+    - baseline

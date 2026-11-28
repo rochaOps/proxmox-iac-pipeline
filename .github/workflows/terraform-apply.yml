@@ -1,0 +1,93 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "terraform/**"
+      - "ansible/**"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-homelab
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: terraform/environments/lab
+
+env:
+  TF_IN_AUTOMATION: "true"
+  AWS_REGION: ap-northeast-1
+
+jobs:
+  terraform-apply:
+    name: Terraform Apply + Ansible baseline
+    runs-on: [self-hosted, homelab]
+    timeout-minutes: 30
+
+    # Runs only in the repository that has the self-hosted runner attached.
+    if: vars.HOMELAB_RUNNER_ENABLED == 'true'
+
+    # The OIDC token subject becomes ...:environment:homelab, the only one the
+    # apply role trusts. Branch rules live in the environment.
+    environment: homelab
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Terraform version
+        run: terraform version
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: "arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/homelab-github-apply"
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: homelab-apply-${{ github.run_id }}
+          allowed-account-ids: "${{ vars.AWS_ACCOUNT_ID }}"
+
+      - name: Terraform init
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+        run: |
+          : "${TF_STATE_BUCKET:?Set GitHub Variable TF_STATE_BUCKET}"
+          : "${TF_STATE_KEY:?Set GitHub Variable TF_STATE_KEY}"
+          terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="encrypt=true"
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Terraform apply
+        env:
+          PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
+          PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_API_TOKEN }}
+          TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+        run: |
+          : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
+          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_API_TOKEN}"
+          : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
+          terraform apply -input=false -no-color -lock-timeout=5m -auto-approve
+
+      - name: Inventory from Terraform outputs
+        run: |
+          terraform output -json vm_ipv4 > "$RUNNER_TEMP/vm_ipv4.json"
+          python3 "$GITHUB_WORKSPACE/ansible/scripts/inventory_from_tf.py" "$RUNNER_TEMP/vm_ipv4.json" > "$GITHUB_WORKSPACE/ansible/inventories/lab/hosts.yml"
+
+      - name: Ansible baseline
+        working-directory: ansible
+        env:
+          ANSIBLE_FORCE_COLOR: "1"
+          # Ansible does not use AWS: clear the credentials exported by the action.
+          AWS_ACCESS_KEY_ID: ""
+          AWS_SECRET_ACCESS_KEY: ""
+          AWS_SESSION_TOKEN: ""
+        run: ansible-playbook playbooks/baseline.yml

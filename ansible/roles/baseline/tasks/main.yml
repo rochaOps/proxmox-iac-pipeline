@@ -1,0 +1,30 @@
+---
+- name: Install base packages
+  ansible.builtin.apt:
+    name: "{{ baseline_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Read the current timezone
+  ansible.builtin.command: timedatectl show --property=Timezone --value
+  register: baseline_current_timezone
+  changed_when: false
+
+- name: Set the timezone
+  ansible.builtin.command: timedatectl set-timezone {{ baseline_timezone }}
+  when: baseline_current_timezone.stdout != baseline_timezone
+  changed_when: true
+
+- name: Harden SSH
+  ansible.builtin.template:
+    src: sshd-baseline.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-baseline.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart ssh
+
+- name: Validate the sshd configuration before restarting
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false

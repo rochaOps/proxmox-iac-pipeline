@@ -1,0 +1,46 @@
+name: Ansible CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ansible/**"
+      - ".github/workflows/ansible-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "ansible/**"
+      - ".github/workflows/ansible-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ansible-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: syntax-check + ansible-lint
+    # Static checks only, no access to the VMs: runs on a GitHub-hosted runner.
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: ansible
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Ansible tooling
+        run: pipx install --include-deps ansible-lint
+
+      - name: Syntax check
+        run: ansible-playbook --syntax-check -i inventories/lab/hosts.example.yml playbooks/baseline.yml
+
+      - name: ansible-lint
+        run: ansible-lint playbooks/ roles/

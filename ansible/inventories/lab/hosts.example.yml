@@ -1,0 +1,9 @@
+# In CI this file is generated from `terraform output -json vm_ipv4`
+# (scripts/inventory_from_tf.py). To run by hand on the control node, copy it
+# to hosts.yml (ignored by Git) and fill in the VM addresses.
+all:
+  children:
+    lab:
+      hosts:
+        tf-test-01:
+          ansible_host: 10.100.60.100

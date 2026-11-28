@@ -1,0 +1,55 @@
+name: Runner smoke test
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/runner-smoke-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    name: Control node reaches the lab
+    runs-on: [self-hosted, homelab]
+    timeout-minutes: 5
+
+    # Runs only in the repository that has the self-hosted runner attached,
+    # and never for pull requests from forks.
+    if: >-
+      vars.HOMELAB_RUNNER_ENABLED == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+
+    env:
+      PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
+      FIREWALL_GUI_URL: ${{ vars.FIREWALL_GUI_URL }}
+
+    steps:
+      - name: Runner identity
+        run: |
+          echo "host: $(hostname)  user: $(whoami)"
+          ip -4 -brief addr show scope global
+
+      - name: Installed tools
+        run: |
+          terraform version
+          ansible --version | head -1
+          git --version
+
+      - name: Proxmox API responds
+        run: |
+          : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
+          curl -sk -o /dev/null -w "HTTP %{http_code}\n" --max-time 10 "${PROXMOX_VE_ENDPOINT%/}/api2/json/version"
+
+      - name: Firewall GUI stays blocked
+        run: |
+          : "${FIREWALL_GUI_URL:?Set GitHub Variable FIREWALL_GUI_URL}"
+          if curl -sk -o /dev/null --max-time 5 "$FIREWALL_GUI_URL"; then
+            echo "::error::The runner reached the OPNsense GUI; review the control network rules"
+            exit 1
+          fi
+          echo "OPNsense GUI blocked, as expected"
