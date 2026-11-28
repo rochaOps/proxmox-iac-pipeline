@@ -8,7 +8,7 @@ GitOps pipeline for an on-premises Proxmox VE lab. Virtual machines are declared
 The lab is where I practice for the CKA, Linux administration and Kubernetes, using the same workflow a team would use in production: everything in Git, changes through pull requests, short-lived credentials and no secrets in the repository.
 
 > [!NOTE]
-> This is the public, sanitized copy of the private repository that runs the live pipeline. IP addresses and hostnames in the docs are illustrative, account identifiers live in GitHub variables, and the jobs that need the self-hosted runner are skipped here on purpose (see [Self-hosted runner in a public repository](#self-hosted-runner-in-a-public-repository)).
+> This repository is a sanitized reference implementation. Its workflows can differ from the private deployment pipeline. Saved-plan deployment and refresh-only inventory in this version have been statically checked; their end-to-end status must be verified on the private runner. IP addresses and hostnames in the docs are illustrative, account identifiers live in GitHub variables, and the jobs that need the self-hosted runner are skipped here on purpose (see [Self-hosted runner in a public repository](#self-hosted-runner-in-a-public-repository)).
 
 ## Highlights
 
