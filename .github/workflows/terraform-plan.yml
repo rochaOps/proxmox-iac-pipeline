@@ -34,7 +34,7 @@ jobs:
     # Runs only in the repository that has the self-hosted runner attached
     # (HOMELAB_RUNNER_ENABLED), and never for pull requests from forks.
     if: >-
-      vars.HOMELAB_RUNNER_ENABLED == 'true' &&
+      github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
@@ -85,6 +85,18 @@ jobs:
             terraform show -no-color tfplan
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Identify reviewed tree
+        id: tree
+        run: echo "sha=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - name: Store reviewed plan in the private repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-plan-${{ steps.tree.outputs.sha }}
+          path: terraform/environments/lab/tfplan
+          retention-days: 3
+          overwrite: true
 
       - name: Remove plan file
         if: always()

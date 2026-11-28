@@ -13,11 +13,12 @@ on:
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 concurrency:
   group: terraform-homelab
-  cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -34,7 +35,7 @@ jobs:
     timeout-minutes: 30
 
     # Runs only in the repository that has the self-hosted runner attached.
-    if: vars.HOMELAB_RUNNER_ENABLED == 'true'
+    if: github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true' && github.ref == 'refs/heads/main'
 
     # The OIDC token subject becomes ...:environment:homelab, the only one the
     # apply role trusts. Branch rules live in the environment.
@@ -67,6 +68,37 @@ jobs:
       - name: Terraform validate
         run: terraform validate
 
+      - name: Locate the reviewed plan for this exact tree
+        id: reviewed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          name="reviewed-plan-$tree"
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/terraform-plan.yml" --jq .id)
+          artifacts=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" --jq '.artifacts[] | select(.expired == false) | [.id, .workflow_run.id] | @tsv')
+          while read -r artifact run; do
+            [[ -n "$run" ]] || continue
+            metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")
+            if jq -e --argjson id "$workflow_id" '.workflow_id == $id and .event == "pull_request" and .conclusion == "success" and .head_repository.id == .repository.id' <<< "$metadata" >/dev/null; then
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$artifacts"
+          echo "::error::No successful PR plan for the merged tree. Generate and review a fresh plan."
+          exit 1
+
+      - name: Download reviewed plan
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.reviewed.outputs.artifact }}
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.reviewed.outputs.run }}
+          path: ${{ runner.temp }}/reviewed-${{ github.run_id }}
+
       - name: Terraform apply
         env:
           PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
@@ -78,7 +110,7 @@ jobs:
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
           : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_APPLY_TOKEN in the homelab environment}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
-          terraform apply -input=false -no-color -lock-timeout=5m -auto-approve
+          terraform apply -input=false -no-color -lock-timeout=5m "$RUNNER_TEMP/reviewed-$GITHUB_RUN_ID/tfplan"
 
       - name: Inventory from Terraform outputs
         run: |
@@ -94,3 +126,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ""
           AWS_SESSION_TOKEN: ""
         run: ansible-playbook playbooks/baseline.yml
+
+      - name: Remove downloaded plan
+        if: always()
+        run: rm -f "$RUNNER_TEMP/reviewed-$GITHUB_RUN_ID/tfplan"

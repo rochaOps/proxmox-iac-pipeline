@@ -87,7 +87,7 @@ flowchart LR
 1. A pull request that touches `terraform/` runs `terraform-ci` on a GitHub-hosted runner and `terraform-plan` on the control node. Changes under `ansible/` run `ansible-ci`.
 2. The plan job assumes the plan role through OIDC, reads the state from S3 with the read-only Proxmox token and publishes the plan in the job summary for review.
 3. A merge to `main` that touches `terraform/` starts `terraform-apply` in the `homelab` environment. It assumes the apply role, applies the change, builds the inventory from `terraform output -json vm_ipv4` and runs the `baseline` playbook on every VM.
-4. A merge that touches `ansible/` starts `ansible-apply`, which builds the same inventory from the state and runs the playbook, without `terraform apply`.
+4. A merge that touches `ansible/` starts `ansible-apply`, which refreshes the guest-agent addresses in memory and builds the inventory and runs the playbook, without `terraform apply`.
 5. Every day, `terraform-drift` plans against `main` and fails if the infrastructure has drifted.
 
 | Workflow | Trigger | Runner | What it does |
@@ -95,7 +95,7 @@ flowchart LR
 | [`terraform-ci.yml`](.github/workflows/terraform-ci.yml) | Pull request or push to `main` touching `terraform/` | GitHub-hosted | `fmt -check`, `init -backend=false` + `validate`, TFLint |
 | [`terraform-plan.yml`](.github/workflows/terraform-plan.yml) | Pull request to `main` touching `terraform/` | Self-hosted | `plan` against the S3 state with the read-only token; result in the job summary |
 | [`terraform-apply.yml`](.github/workflows/terraform-apply.yml) | Push to `main` touching `terraform/`, or manual | Self-hosted | `apply` in the `homelab` environment, inventory from outputs, `baseline` playbook |
-| [`ansible-apply.yml`](.github/workflows/ansible-apply.yml) | Push to `main` touching `ansible/`, or manual | Self-hosted | Inventory from the state outputs and `baseline` playbook, without `terraform apply` |
+| [`ansible-apply.yml`](.github/workflows/ansible-apply.yml) | Push to `main` touching `ansible/`, or manual | Self-hosted | Inventory from a refresh-only plan and `baseline` playbook, without `terraform apply` |
 | [`terraform-drift.yml`](.github/workflows/terraform-drift.yml) | Daily at 06:17 JST, or manual | Self-hosted | `plan -detailed-exitcode`; fails and shows the plan in the job summary when the infrastructure differs from `main` |
 | [`ansible-ci.yml`](.github/workflows/ansible-ci.yml) | Pull request or push to `main` touching `ansible/` | GitHub-hosted | `--syntax-check` and ansible-lint |
 | [`runner-smoke-test.yml`](.github/workflows/runner-smoke-test.yml) | Manual | Self-hosted | Checks tools, access to the Proxmox API and that the firewall GUI stays blocked |
@@ -136,7 +136,7 @@ GitHub advises against attaching self-hosted runners to public repositories: a p
 
 **Apply only through the pipeline.** A local `apply` left the provider's ID-generator lock (`/tmp/terraform-provider-proxmox-id-gen.lock`) owned by the admin user, and the next pipeline run, as `gh-runner`, failed on it. One identity applies, and it is the pipeline.
 
-**Ansible-only merges never run `terraform apply`.** `apply -auto-approve` computes a fresh plan at merge time. When a pull request only changed `ansible/`, nobody had reviewed any plan, so drift accumulated in Proxmox would be reverted without notice. Ansible changes run the playbook alone, against the addresses stored in the state.
+**Ansible-only merges never run `terraform apply`.** `apply -auto-approve` computes a fresh plan at merge time. When a pull request only changed `ansible/`, nobody had reviewed any plan, so drift accumulated in Proxmox would be reverted without notice. Ansible changes run the playbook alone, using current addresses from a refresh-only plan.
 
 **Drift is reported, not silently corrected.** A daily plan with `-detailed-exitcode` fails when Proxmox differs from `main` and shows the plan in the job summary. A test VM powered off by hand, for example, showed up as `started = false -> true` in the next plan.
 
@@ -200,6 +200,12 @@ Versions are pinned: Terraform `~> 1.17.0` and provider [`bpg/proxmox`](https://
 - Installs base packages and sets the timezone.
 - Drops `/etc/ssh/sshd_config.d/10-baseline.conf` with `PermitRootLogin no` and `PasswordAuthentication no`; `sshd -t` validates the configuration before the restart handler runs.
 - The playbook waits for SSH and for cloud-init before gathering facts, accepting cloud-init's rc 2 (finished with warnings).
+
+### Deploy requirements
+
+The private runner needs GitHub CLI and jq. The PR workflow stores its binary plan for three days as a private Actions artifact. Treat access to repository artifacts as access to sensitive plan data. Terraform Apply requires a successful PR plan for the exact merged Git tree and applies that file. An expired, missing or stale plan requires a fresh PR plan and review. For concurrent merges, update the PR against current main before reviewing its plan.
+
+Mixed pushes run the baseline in Terraform Apply. Ansible-only pushes refresh VM addresses without persisting state. Configure the module input `inventory_ipv4_cidr` for the actual lab subnet before deployment. The example uses `10.100.60.0/24`. Each VM must report exactly one distinct address on its configured interface within that subnet.
 
 ## Usage
 

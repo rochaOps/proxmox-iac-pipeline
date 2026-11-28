@@ -67,3 +67,14 @@ variable "tags" {
   type        = list(string)
   default     = []
 }
+
+variable "inventory_ipv4_cidr" {
+  description = "IPv4 subnet reachable by the Ansible runner"
+  type        = string
+  default     = "10.100.60.0/24"
+
+  validation {
+    condition     = can(cidrnetmask(var.inventory_ipv4_cidr))
+    error_message = "Provide an IPv4 CIDR for the lab network."
+  }
+}

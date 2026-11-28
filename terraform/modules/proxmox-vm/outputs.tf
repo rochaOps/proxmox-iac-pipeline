@@ -23,5 +23,8 @@ output "name" {
 
 output "ipv4_address" {
   description = "IPv4 address of the VM's network device, matched by MAC, as reported by the guest agent; null until the agent responds"
-  value       = try([for address in local.nic_ipv4_addresses : address if address != null][0], null)
+  value = try(one(distinct([
+    for address in local.nic_ipv4_addresses : address
+    if try(cidrhost("${address}/${split("/", var.inventory_ipv4_cidr)[1]}", 0) == cidrhost(var.inventory_ipv4_cidr, 0), false)
+  ])), null)
 }
