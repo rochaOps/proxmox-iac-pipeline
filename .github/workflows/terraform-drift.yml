@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 20
 
     # Runs only in the repository that has the self-hosted runner attached.
-    if: vars.HOMELAB_RUNNER_ENABLED == 'true'
+    if: github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true'
 
     # This job only plans, but the role that trusts jobs from main is the apply
     # role, and it requires the homelab environment.

@@ -3,12 +3,12 @@
 [![Terraform CI](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/terraform-ci.yml/badge.svg)](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/terraform-ci.yml)
 [![Ansible CI](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/ansible-ci.yml/badge.svg)](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/ansible-ci.yml)
 
-GitOps pipeline for an on-premises Proxmox VE lab. Virtual machines are declared in Terraform, configured by Ansible and delivered by GitHub Actions: every pull request gets a `terraform plan`, and every merge to `main` runs `terraform apply` followed by the Ansible baseline on the new VMs. Terraform state lives in Amazon S3 and the pipeline reaches AWS through OIDC, so there are no long-lived cloud keys anywhere.
+Public, sanitized companion to a private GitOps pipeline for an on-premises Proxmox VE lab. Terraform defines the VMs, Ansible configures them, and GitHub Actions runs static checks here. The private pipeline plans eligible pull requests and is designed to apply the reviewed plan after a Terraform merge, then run the Ansible baseline. S3 stores Terraform state; GitHub Actions uses AWS OIDC rather than static AWS access keys.
 
 The lab is where I practice for the CKA, Linux administration and Kubernetes, using the same workflow a team would use in production: everything in Git, changes through pull requests, short-lived credentials and no secrets in the repository.
 
 > [!NOTE]
-> This repository is a sanitized reference implementation. Its workflows can differ from the private deployment pipeline. Saved-plan deployment and refresh-only inventory in this version have been statically checked; their end-to-end status must be verified on the private runner. IP addresses and hostnames in the docs are illustrative, account identifiers live in GitHub variables, and the jobs that need the self-hosted runner are skipped here on purpose (see [Self-hosted runner in a public repository](#self-hosted-runner-in-a-public-repository)).
+> The public workflows use placeholders and do not access Proxmox or deploy. See [the validation record](docs/validation.md) for what passed in the private lab, what is covered by public CI, and what has not been verified end to end.
 
 ## Highlights
 
@@ -118,7 +118,7 @@ Only the jobs that must reach Proxmox run on the self-hosted runner; static chec
 
 ### Self-hosted runner in a public repository
 
-GitHub advises against attaching self-hosted runners to public repositories: a pull request from a fork brings its own workflow files, so it could run arbitrary code on the runner's machine. The runner is registered only to the private repository. In this copy, the jobs that need it check `HOMELAB_RUNNER_ENABLED` and are skipped while the variable is unset, and the plan and smoke-test jobs also refuse pull requests from forks. Those conditions are a second layer: the real boundary is that no runner is attached here.
+GitHub advises against attaching self-hosted runners to public repositories: a pull request from a fork brings its own workflow files, so it could run arbitrary code on the runner's machine. The runner is registered only to the private repository. In this copy, the jobs that need it require a private repository and `HOMELAB_RUNNER_ENABLED`, and the plan and smoke-test jobs also refuse pull requests from forks. Those conditions are a second layer: the real boundary is that no runner is attached here.
 
 ## Design decisions
 
@@ -203,7 +203,7 @@ Versions are pinned: Terraform `~> 1.17.0` and provider [`bpg/proxmox`](https://
 
 ### Deploy requirements
 
-The private runner needs GitHub CLI and jq. The PR workflow stores its binary plan for three days as a private Actions artifact. Treat access to repository artifacts as access to sensitive plan data. Terraform Apply requires a successful PR plan for the exact merged Git tree and applies that file. An expired, missing or stale plan requires a fresh PR plan and review. For concurrent merges, update the PR against current main before reviewing its plan.
+The Apply job uses the GitHub API to identify the merged, same-repository PR and match its successful Terraform Plan run and exact tree. The PR workflow stores its binary plan for three days as a private Actions artifact. Treat access to repository artifacts as access to sensitive plan data. Terraform Apply requires a successful PR plan for the exact merged Git tree and applies that file. An expired, missing or stale plan requires a fresh PR plan and review. For concurrent merges, update the PR against current main before reviewing its plan.
 
 Mixed pushes run the baseline in Terraform Apply. Ansible-only pushes refresh VM addresses without persisting state. Configure the module input `inventory_ipv4_cidr` for the actual lab subnet before deployment. The example uses `10.100.60.0/24`. Each VM must report exactly one distinct address on its configured interface within that subnet.
 
@@ -270,13 +270,11 @@ ansible-playbook playbooks/baseline.yml --private-key ~/.ssh/lab_ed25519
 - **Removing a VM**: delete its entry from `locals.vms` and merge.
 - **Removing everything**: `terraform destroy` removes all lab VMs (validated). The Proxmox token can then be revoked with `pveum user token remove terraform@pve tf`.
 
-## Validated
+## Verified results
 
-- `terraform apply` creates the VM on VLAN 60 with a DHCP address and returns the IP through the guest agent; `terraform destroy` removes everything.
-- Pull requests run the static checks and the plan; merges to `main` run the apply and the Ansible baseline on the new VMs.
-- The address picked by MAC is the VM's VLAN 60 address, and a merge touching `ansible/` ran the baseline through `ansible-apply` without `terraform apply`.
-- The drift check ran with the read-only token, read the guest agent of the running VM and reported no changes.
-- The smoke test confirms that the control node reaches the Proxmox API and cannot reach the firewall GUI.
+- **Public CI**: Terraform format, validation and TFLint; Ansible syntax and lint. The private runner jobs do not deploy from this repository.
+- **Private lab**: a historical Terraform Apply and Ansible baseline passed. A later Terraform Plan returned `No changes`. The smoke test confirmed API reachability and firewall isolation.
+- **Still to verify**: a later Apply stopped because its write credential was missing. The current saved-plan Apply has not yet been demonstrated end to end. See the [validation record](docs/validation.md).
 
 ## Tech stack
 

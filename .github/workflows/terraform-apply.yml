@@ -14,6 +14,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
   id-token: write
 
 concurrency:
@@ -68,27 +69,29 @@ jobs:
       - name: Terraform validate
         run: terraform validate
 
-      - name: Locate the reviewed plan for this exact tree
+      - name: Identify the merged PR and its saved plan
         id: reviewed
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tree=$(git rev-parse 'HEAD^{tree}')
-          name="reviewed-plan-$tree"
-          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/terraform-plan.yml" --jq .id)
-          artifacts=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" --jq '.artifacts[] | select(.expired == false) | [.id, .workflow_run.id] | @tsv')
-          while read -r artifact run; do
-            [[ -n "$run" ]] || continue
-            metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")
-            if jq -e --argjson id "$workflow_id" '.workflow_id == $id and .event == "pull_request" and .conclusion == "success" and .head_repository.id == .repository.id' <<< "$metadata" >/dev/null; then
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$artifacts"
-          echo "::error::No successful PR plan for the merged tree. Generate and review a fresh plan."
-          exit 1
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const args = { owner, repo };
+            const commit = await github.rest.repos.getCommit({ ...args, ref: context.sha });
+            const tree = commit.data.commit.tree.sha;
+            const prs = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, { ...args, commit_sha: context.sha });
+            const pr = prs.find(p => p.merged_at && p.base.ref === 'main' && p.merge_commit_sha === context.sha && p.head.repo?.id === p.base.repo.id);
+            if (!pr) throw new Error('No merged same-repository PR matches this commit.');
+            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, { ...args, name: 'reviewed-plan-' + tree });
+            const workflow = await github.rest.actions.getWorkflow({ ...args, workflow_id: 'terraform-plan.yml' });
+            for (const artifact of artifacts) {
+              if (artifact.expired || artifact.workflow_run?.head_sha !== pr.head.sha) continue;
+              const { data: run } = await github.rest.actions.getWorkflowRun({ ...args, run_id: artifact.workflow_run.id });
+              if (run.workflow_id !== workflow.data.id || run.event !== 'pull_request' || run.conclusion !== 'success' || !run.pull_requests.some(p => p.number === pr.number)) continue;
+              core.setOutput('artifact', String(artifact.id));
+              core.setOutput('run', String(run.id));
+              return;
+            }
+            throw new Error('No valid saved plan for the merged PR and tree. Review a fresh PR plan.');
 
       - name: Download reviewed plan
         uses: actions/download-artifact@v4

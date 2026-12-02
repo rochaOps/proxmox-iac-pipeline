@@ -25,37 +25,52 @@ env:
   AWS_REGION: ap-northeast-1
 
 jobs:
+  scope:
+    name: Check push scope
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Mixed pushes use the Terraform Apply workflow to run Ansible once.
+      - name: Detect Terraform changes in the same push
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null \
+            && ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- terraform/; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Terraform also changed. The Terraform Apply workflow will run the playbook." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   ansible-apply:
     name: Ansible baseline
+    needs: scope
+    if: github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true' && needs.scope.outputs.run == 'true'
     runs-on: [self-hosted, homelab]
     timeout-minutes: 20
 
-    # Runs only in the repository that has the self-hosted runner attached.
-    if: vars.HOMELAB_RUNNER_ENABLED == 'true'
-
-    # This job only reads the state, but the role that trusts jobs from main is
-    # the apply role, and it requires the homelab environment. No step here
-    # runs terraform apply.
+    # No Terraform apply runs here. The main-branch AWS role requires this environment.
     environment: homelab
+
+    defaults:
+      run:
+        working-directory: terraform/environments/lab
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-        with:
-          fetch-depth: 0
-
-      - name: Delegate mixed pushes to Terraform Apply
-        id: scope
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == push ]] && ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- terraform/; then
-            echo "mixed=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Configure AWS credentials
-        if: steps.scope.outputs.mixed != 'true'
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: "arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/homelab-github-apply"
@@ -64,8 +79,6 @@ jobs:
           allowed-account-ids: "${{ vars.AWS_ACCOUNT_ID }}"
 
       - name: Terraform init
-        if: steps.scope.outputs.mixed != 'true'
-        working-directory: terraform/environments/lab
         env:
           TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
@@ -74,28 +87,26 @@ jobs:
           : "${TF_STATE_KEY:?Set GitHub Variable TF_STATE_KEY}"
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="encrypt=true"
 
-      # Refresh in memory and read the proposed outputs without writing state.
-      - name: Inventory from the state
+      - name: Generate inventory using current addresses
         env:
           PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
           PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_PLAN_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
-        if: steps.scope.outputs.mixed != 'true'
-        working-directory: terraform/environments/lab
         run: |
+          : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_PLAN_TOKEN}"
+          : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
           set -euo pipefail
           plan=$(mktemp "$RUNNER_TEMP/inventory.XXXXXXXX")
           trap 'rm -f "$plan"' EXIT
-          terraform plan -refresh-only -input=false -lock-timeout=5m -out="$plan"
-          terraform show -json "$plan" | jq -e '.planned_values.outputs.vm_ipv4.value | select(type == "object")' > "$RUNNER_TEMP/vm_ipv4.json"
+          terraform plan -refresh-only -input=false -no-color -lock-timeout=5m -out="$plan"
+          terraform show -json "$plan" | python3 -c 'import json,sys; json.dump(json.load(sys.stdin)["planned_values"]["outputs"]["vm_ipv4"]["value"], sys.stdout)' > "$RUNNER_TEMP/vm_ipv4.json"
           python3 "$GITHUB_WORKSPACE/ansible/scripts/inventory_from_tf.py" "$RUNNER_TEMP/vm_ipv4.json" > "$GITHUB_WORKSPACE/ansible/inventories/lab/hosts.yml"
 
       - name: Ansible baseline
-        if: steps.scope.outputs.mixed != 'true'
         working-directory: ansible
         env:
           ANSIBLE_FORCE_COLOR: "1"
-          # Ansible does not use AWS: clear the credentials exported by the action.
+          # Ansible does not need AWS credentials.
           AWS_ACCESS_KEY_ID: ""
           AWS_SECRET_ACCESS_KEY: ""
           AWS_SESSION_TOKEN: ""

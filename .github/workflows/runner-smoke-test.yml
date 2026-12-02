@@ -20,7 +20,7 @@ jobs:
     # Runs only in the repository that has the self-hosted runner attached,
     # and never for pull requests from forks.
     if: >-
-      vars.HOMELAB_RUNNER_ENABLED == 'true' &&
+      github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
 
@@ -39,11 +39,17 @@ jobs:
           terraform version
           ansible --version | head -1
           git --version
+          python3 --version
 
       - name: Proxmox API responds
         run: |
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
-          curl -sk -o /dev/null -w "HTTP %{http_code}\n" --max-time 10 "${PROXMOX_VE_ENDPOINT%/}/api2/json/version"
+          status=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 10 "${PROXMOX_VE_ENDPOINT%/}/api2/json/version")
+          echo "Proxmox API returned HTTP $status"
+          case "$status" in
+            200|401) ;; # The endpoint is reachable; 401 is expected without credentials.
+            *) echo "::error::Unexpected HTTP status from the Proxmox API"; exit 1 ;;
+          esac
 
       - name: Firewall GUI stays blocked
         run: |
