@@ -67,10 +67,12 @@ jobs:
           # Plan only: the read-only token is enough.
           PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_PLAN_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+          TF_VAR_lab_ipv4_cidr: ${{ vars.LAB_IPV4_CIDR }}
         run: |
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
           : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_PLAN_TOKEN}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
+          : "${TF_VAR_lab_ipv4_cidr:?Set GitHub Variable LAB_IPV4_CIDR}"
           set +e
           terraform plan -input=false -no-color -lock-timeout=10m -detailed-exitcode -out=tfplan
           code=$?

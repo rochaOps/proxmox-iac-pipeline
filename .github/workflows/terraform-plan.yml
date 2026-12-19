@@ -7,6 +7,7 @@ on:
     paths:
       - "terraform/**"
       - ".github/workflows/terraform-plan.yml"
+      - ".github/workflows/terraform-apply.yml"
 
 permissions:
   contents: read
@@ -71,10 +72,12 @@ jobs:
           # token lives in the homelab environment, which only accepts main.
           PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_PLAN_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+          TF_VAR_lab_ipv4_cidr: ${{ vars.LAB_IPV4_CIDR }}
         run: |
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
           : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_PLAN_TOKEN}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
+          : "${TF_VAR_lab_ipv4_cidr:?Set GitHub Variable LAB_IPV4_CIDR}"
           terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
 
       - name: Plan summary
@@ -93,8 +96,9 @@ jobs:
       - name: Store reviewed plan in the private repository
         uses: actions/upload-artifact@v4
         with:
-          name: reviewed-plan-${{ steps.tree.outputs.sha }}
+          name: reviewed-plan-pr-${{ github.event.pull_request.number }}-${{ steps.tree.outputs.sha }}
           path: terraform/environments/lab/tfplan
+          if-no-files-found: error
           retention-days: 3
           overwrite: true
 

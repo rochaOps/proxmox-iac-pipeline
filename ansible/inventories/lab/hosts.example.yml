@@ -1,9 +1,19 @@
-# In CI this file is generated from `terraform output -json vm_ipv4`
-# (scripts/inventory_from_tf.py). To run by hand on the control node, copy it
-# to hosts.yml (ignored by Git) and fill in the VM addresses.
+# Illustrative inventory. CI generates hosts.yml from Terraform outputs.
 all:
   children:
     lab:
-      hosts:
-        tf-test-01:
-          ansible_host: 10.100.60.100
+      children:
+        kubernetes:
+          children:
+            kube_control_plane:
+              hosts:
+                k8s-control-01:
+                  ansible_host: 10.100.60.20
+            kube_workers:
+              hosts:
+                k8s-worker-01:
+                  ansible_host: 10.100.60.21
+                k8s-worker-02:
+                  ansible_host: 10.100.60.22
+                k8s-worker-03:
+                  ansible_host: 10.100.60.23

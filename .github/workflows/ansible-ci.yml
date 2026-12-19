@@ -39,6 +39,9 @@ jobs:
       - name: Install Ansible tooling
         run: pipx install --include-deps ansible-lint
 
+      - name: Inventory unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
       - name: Syntax check
         run: ansible-playbook --syntax-check -i inventories/lab/hosts.example.yml playbooks/baseline.yml
 

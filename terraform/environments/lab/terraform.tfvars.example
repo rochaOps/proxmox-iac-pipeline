@@ -1,4 +1,4 @@
-# Copy to terraform.tfvars (ignored by Git) and paste the public key.
-# On the control node:
-#   echo "ssh_public_keys = [\"$(cat ~/.ssh/lab_ed25519.pub)\"]" > terraform.tfvars
-ssh_public_keys = ["ssh-ed25519 AAAA... controlnode-lab"]
+# Copy to terraform.tfvars (ignored by Git). Substitute your actual subnet
+# and public SSH keys; never paste a private key or API token here.
+lab_ipv4_cidr   = "10.100.60.0/24"
+ssh_public_keys = ["ssh-ed25519 AAAA... admin-example", "ssh-ed25519 AAAA... runner-example", "ssh-ed25519 AAAA... desktop-example"]
