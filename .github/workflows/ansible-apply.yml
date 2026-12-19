@@ -55,7 +55,7 @@ jobs:
   ansible-apply:
     name: Ansible baseline
     needs: scope
-    if: github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true' && needs.scope.outputs.run == 'true'
+    if: github.event.repository.private && vars.HOMELAB_RUNNER_ENABLED == 'true' && github.ref == 'refs/heads/main' && needs.scope.outputs.run == 'true'
     runs-on: [self-hosted, homelab]
     timeout-minutes: 20
 
@@ -88,21 +88,31 @@ jobs:
           terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" -backend-config="encrypt=true"
 
       - name: Generate inventory using current addresses
+        id: inventory
         env:
           PROXMOX_VE_ENDPOINT: ${{ vars.PROXMOX_VE_ENDPOINT }}
           PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_PLAN_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+          TF_VAR_lab_ipv4_cidr: ${{ vars.LAB_IPV4_CIDR }}
         run: |
+          : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
           : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_PLAN_TOKEN}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
+          : "${TF_VAR_lab_ipv4_cidr:?Set GitHub Variable LAB_IPV4_CIDR}"
           set -euo pipefail
           plan=$(mktemp "$RUNNER_TEMP/inventory.XXXXXXXX")
           trap 'rm -f "$plan"' EXIT
           terraform plan -refresh-only -input=false -no-color -lock-timeout=5m -out="$plan"
           terraform show -json "$plan" | python3 -c 'import json,sys; json.dump(json.load(sys.stdin)["planned_values"]["outputs"]["vm_ipv4"]["value"], sys.stdout)' > "$RUNNER_TEMP/vm_ipv4.json"
           python3 "$GITHUB_WORKSPACE/ansible/scripts/inventory_from_tf.py" "$RUNNER_TEMP/vm_ipv4.json" > "$GITHUB_WORKSPACE/ansible/inventories/lab/hosts.yml"
+          python3 -c 'import json,sys; print("has_hosts=" + str(bool(json.load(open(sys.argv[1], encoding="utf-8")))).lower())' "$RUNNER_TEMP/vm_ipv4.json" >> "$GITHUB_OUTPUT"
+
+      - name: Empty inventory
+        if: steps.inventory.outputs.has_hosts == 'false'
+        run: echo "No VMs in the lab state. Playbook skipped." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Ansible baseline
+        if: steps.inventory.outputs.has_hosts == 'true'
         working-directory: ansible
         env:
           ANSIBLE_FORCE_COLOR: "1"

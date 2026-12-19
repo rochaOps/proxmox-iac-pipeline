@@ -22,3 +22,7 @@
 
   roles:
     - baseline
+
+# Both deployment workflows call this entry point; only Kubernetes nodes run the imported plays.
+- name: Configure the Kubernetes cluster
+  ansible.builtin.import_playbook: kubernetes.yml

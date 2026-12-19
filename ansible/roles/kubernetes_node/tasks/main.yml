@@ -1,0 +1,193 @@
+---
+- name: Validate the operating system
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == "Debian"
+      - ansible_facts.distribution_major_version == "13"
+
+- name: Check x86-64 capabilities exposed to the guest
+  ansible.builtin.command: /lib64/ld-linux-x86-64.so.2 --help
+  register: kubernetes_node_cpu_capabilities
+  changed_when: false
+  when: ansible_facts.architecture == "x86_64"
+
+- name: Validate the x86-64-v2 level required by Calico
+  ansible.builtin.assert:
+    that:
+      - "'x86-64-v2 (supported, searched)' in kubernetes_node_cpu_capabilities.stdout"
+    fail_msg: "Virtual CPU is incompatible with Calico: select x86-64-v2-AES in Proxmox and power-cycle the VM."
+  when: ansible_facts.architecture == "x86_64"
+
+- name: Install the runtime and dependencies
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - containerd
+      - iptables
+      - conntrack
+      - python3-debian
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Disable persistent swap
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(\s*[^#\s]+\s+\S+\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Disable active swap
+  ansible.builtin.command: swapoff -a
+  when: ansible_facts.swaptotal_mb | int > 0
+  changed_when: true
+
+- name: Configure kernel modules
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/kubernetes.conf
+    content: |
+      overlay
+      br_netfilter
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load kernel modules
+  ansible.builtin.command: "modprobe {{ item }}"
+  loop:
+    - overlay
+    - br_netfilter
+  changed_when: false
+
+- name: Configure forwarding and bridge netfilter
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-kubernetes.conf
+    content: |
+      net.bridge.bridge-nf-call-iptables = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.ipv4.ip_forward = 1
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load Kubernetes sysctl settings
+  ansible.builtin.command: sysctl -p /etc/sysctl.d/99-kubernetes.conf
+  changed_when: false
+
+- name: Create the containerd configuration directory
+  ansible.builtin.file:
+    path: /etc/containerd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Generate the default configuration with CRI enabled
+  ansible.builtin.command: containerd config default
+  register: kubernetes_node_containerd_default
+  changed_when: false
+
+- name: Configure containerd with systemd cgroups and Calico CNI paths
+  ansible.builtin.copy:
+    dest: /etc/containerd/config.toml
+    content: |
+      {{ kubernetes_node_containerd_default.stdout
+         | replace('SystemdCgroup = false', 'SystemdCgroup = true')
+         | regex_replace('(?m)^[ ]*bin_dir[ ]*=.*$', '      bin_dir = "/opt/cni/bin"', mandatory_count=1)
+         | regex_replace('(?m)^[ ]*conf_dir[ ]*=.*$', '      conf_dir = "/etc/cni/net.d"', mandatory_count=1) }}
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart containerd
+
+- name: Enable containerd
+  ansible.builtin.systemd_service:
+    name: containerd
+    enabled: true
+    state: started
+
+- name: Apply runtime configuration before kubeadm
+  ansible.builtin.meta: flush_handlers
+
+- name: Read effective containerd configuration
+  ansible.builtin.command: containerd config dump
+  register: kubernetes_node_containerd_effective
+  changed_when: false
+
+- name: Check CNI paths before initializing Kubernetes
+  ansible.builtin.assert:
+    that:
+      - >-
+        'bin_dir = "/opt/cni/bin"' in kubernetes_node_containerd_effective.stdout
+      - >-
+        'conf_dir = "/etc/cni/net.d"' in kubernetes_node_containerd_effective.stdout
+      - "'SystemdCgroup = true' in kubernetes_node_containerd_effective.stdout"
+    fail_msg: "Containerd must use Calico CNI paths and systemd cgroups."
+
+- name: Create the APT keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the Kubernetes repository signing key
+  ansible.builtin.get_url:
+    url: "https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_minor }}/deb/Release.key"
+    dest: /etc/apt/keyrings/kubernetes.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Remove the legacy APT source managed by this role
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/kubernetes.list
+    state: absent
+
+- name: Configure the Kubernetes repository in Deb822 format
+  ansible.builtin.deb822_repository:
+    name: kubernetes
+    types:
+      - deb
+    uris:
+      - "https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_minor }}/deb/"
+    suites:
+      - "/"
+    signed_by: /etc/apt/keyrings/kubernetes.asc
+    state: present
+    enabled: true
+
+- name: Install kubeadm kubelet and kubectl
+  ansible.builtin.apt:
+    name:
+      - kubeadm
+      - kubelet
+      - kubectl
+    state: present
+    # The deb822_repository module does not refresh APT indexes.
+    update_cache: true
+
+- name: Hold packages for manual CKA upgrades
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubeadm
+    - kubelet
+    - kubectl
+
+- name: Configure the crictl endpoint
+  ansible.builtin.copy:
+    dest: /etc/crictl.yaml
+    content: |
+      runtime-endpoint: {{ kubernetes_cri_socket }}
+      image-endpoint: {{ kubernetes_cri_socket }}
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Enable kubelet
+  ansible.builtin.systemd_service:
+    name: kubelet
+    enabled: true
+    state: started

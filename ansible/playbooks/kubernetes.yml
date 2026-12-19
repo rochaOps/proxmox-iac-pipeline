@@ -1,0 +1,303 @@
+---
+- name: Prepare the four Kubernetes nodes
+  hosts: kubernetes
+  become: true
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Check the expected topology
+      ansible.builtin.assert:
+        that:
+          - groups.get('kube_control_plane', []) | length == 1
+          - groups.get('kube_workers', []) | length == 3
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+    - name: Wait for cloud-init
+      ansible.builtin.command: cloud-init status --wait
+      register: kubernetes_cloud_init
+      changed_when: false
+      failed_when: kubernetes_cloud_init.rc not in [0, 2]
+  roles:
+    - kubernetes_node
+
+- name: Initialize the control plane
+  hosts: kube_control_plane
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Identify the installed kubeadm version
+      ansible.builtin.command: kubeadm version -o short
+      register: kubernetes_version
+      changed_when: false
+
+    - name: Run kubeadm init only once
+      ansible.builtin.command:
+        argv:
+          - kubeadm
+          - init
+          - "--kubernetes-version={{ kubernetes_version.stdout }}"
+          - "--apiserver-advertise-address={{ ansible_host }}"
+          - "--control-plane-endpoint={{ ansible_host }}:6443"
+          - "--pod-network-cidr={{ kubernetes_pod_cidr }}"
+          - "--service-cidr={{ kubernetes_service_cidr }}"
+          - "--cri-socket={{ kubernetes_cri_socket }}"
+          - "--node-name={{ inventory_hostname }}"
+          - "--token-ttl=15m"
+        creates: /etc/kubernetes/admin.conf
+      no_log: true
+
+    - name: Wait for the API server to respond
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw=/readyz
+      register: kubernetes_api
+      until: kubernetes_api.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    - name: Create the administrator kubeconfig directory
+      ansible.builtin.file:
+        path: "/home/{{ kubernetes_admin_user }}/.kube"
+        state: directory
+        owner: "{{ kubernetes_admin_user }}"
+        group: "{{ kubernetes_admin_user }}"
+        mode: "0700"
+
+    - name: Install the kubeconfig locally on the control plane
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        remote_src: true
+        dest: "/home/{{ kubernetes_admin_user }}/.kube/config"
+        owner: "{{ kubernetes_admin_user }}"
+        group: "{{ kubernetes_admin_user }}"
+        mode: "0600"
+      no_log: true
+      diff: false
+
+    - name: Download the versioned Calico manifest
+      ansible.builtin.get_url:
+        url: "https://raw.githubusercontent.com/projectcalico/calico/{{ kubernetes_calico_version }}/manifests/calico.yaml"
+        dest: /etc/kubernetes/calico.yaml
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply the Calico CNI
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf apply --server-side -f /etc/kubernetes/calico.yaml
+      register: kubernetes_calico
+      changed_when: "'created' in kubernetes_calico.stdout or 'configured' in kubernetes_calico.stdout"
+
+- name: Join the workers
+  hosts: kube_workers
+  become: true
+  any_errors_fatal: true
+  vars:
+    kubernetes_control: "{{ groups['kube_control_plane'][0] }}"
+  tasks:
+    - name: Check if the worker has already joined
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubernetes_worker_config
+
+    - name: Generate a temporary token with CA verification
+      ansible.builtin.command: kubeadm token create --ttl 15m --print-join-command
+      delegate_to: "{{ kubernetes_control }}"
+      register: kubernetes_join
+      when: not kubernetes_worker_config.stat.exists
+      no_log: true
+      changed_when: true
+      throttle: 1
+
+    - name: Run kubeadm join only on new workers
+      ansible.builtin.command:
+        argv: "{{ (kubernetes_join.stdout.split()) + ['--cri-socket=' ~ kubernetes_cri_socket, '--node-name=' ~ inventory_hostname] }}"
+        creates: /etc/kubernetes/kubelet.conf
+      when: not kubernetes_worker_config.stat.exists
+      no_log: true
+
+- name: Verify the Kubernetes cluster
+  hosts: kube_control_plane
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Wait for the four nodes to register
+      ansible.builtin.command: "kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ item }}"
+      loop: "{{ groups['kubernetes'] }}"
+      register: kubernetes_registered
+      until: kubernetes_registered.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    - name: Wait for all nodes to be Ready
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf
+        wait --for=condition=Ready node {{ groups['kubernetes'] | join(' ') }} --timeout=300s
+      changed_when: false
+
+    - name: Wait for Calico
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status daemonset/calico-node --timeout=300s
+      changed_when: false
+
+    # A recovered installation can retain an old ProgressDeadlineExceeded condition.
+    # Check the current replica counts instead of failing on that old condition.
+    - name: Wait for all CoreDNS replicas to be available
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get deployment coredns -o json
+      register: kubernetes_coredns
+      until: >-
+        kubernetes_coredns.rc == 0 and
+        ((kubernetes_coredns.stdout | from_json).spec.replicas | int) > 0 and
+        ((kubernetes_coredns.stdout | from_json).status.observedGeneration | default(0) | int)
+        >= ((kubernetes_coredns.stdout | from_json).metadata.generation | int) and
+        ((kubernetes_coredns.stdout | from_json).status.updatedReplicas | default(0) | int)
+        == ((kubernetes_coredns.stdout | from_json).spec.replicas | int) and
+        ((kubernetes_coredns.stdout | from_json).status.readyReplicas | default(0) | int)
+        == ((kubernetes_coredns.stdout | from_json).spec.replicas | int) and
+        ((kubernetes_coredns.stdout | from_json).status.availableReplicas | default(0) | int)
+        == ((kubernetes_coredns.stdout | from_json).spec.replicas | int)
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: List cluster nodes
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes -o wide
+      register: kubernetes_nodes
+      changed_when: false
+
+    - name: Display nodes
+      ansible.builtin.debug:
+        var: kubernetes_nodes.stdout_lines
+
+    - name: Test DNS and networking across workers
+      block:
+        - name: Create a temporary smoke-test namespace
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig=/etc/kubernetes/admin.conf
+              - create
+              - -f
+              - "-"
+              - -o
+              - "jsonpath={.metadata.name}"
+            stdin: |
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                generateName: homelab-smoke-
+          register: kubernetes_smoke_namespace
+          changed_when: true
+
+        - name: Create the HTTP server and Service on the first worker
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig=/etc/kubernetes/admin.conf
+              - -n
+              - "{{ kubernetes_smoke_namespace.stdout }}"
+              - create
+              - -f
+              - "-"
+            stdin: |
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: net-server
+                labels:
+                  app: net-server
+              spec:
+                nodeName: k8s-worker-01
+                containers:
+                  - name: nginx
+                    image: nginx:alpine
+                    ports:
+                      - containerPort: 80
+              ---
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: net-server
+              spec:
+                selector:
+                  app: net-server
+                ports:
+                  - port: 80
+                    targetPort: 80
+          changed_when: true
+
+        - name: Wait for the HTTP server
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf
+            -n {{ kubernetes_smoke_namespace.stdout }}
+            wait --for=condition=Ready pod/net-server --timeout=180s
+          changed_when: false
+
+        - name: Run the DNS and HTTP client on the second worker
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig=/etc/kubernetes/admin.conf
+              - -n
+              - "{{ kubernetes_smoke_namespace.stdout }}"
+              - create
+              - -f
+              - "-"
+            stdin: |
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: net-client
+              spec:
+                nodeName: k8s-worker-02
+                restartPolicy: Never
+                containers:
+                  - name: busybox
+                    image: busybox:1.36
+                    command: ["sh", "-ec"]
+                    args:
+                      - |
+                        for i in $(seq 1 20); do
+                          if nslookup kubernetes.default.svc.cluster.local &&
+                            wget -qO- http://net-server | grep -F 'Welcome to nginx!'; then
+                            echo 'DNS and cross-node HTTP OK'
+                            exit 0
+                          fi
+                          sleep 3
+                        done
+                        exit 1
+          changed_when: true
+
+        - name: Wait for the client to succeed
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig=/etc/kubernetes/admin.conf
+              - -n
+              - "{{ kubernetes_smoke_namespace.stdout }}"
+              - wait
+              - "--for=jsonpath={.status.phase}=Succeeded"
+              - pod/net-client
+              - --timeout=180s
+          changed_when: false
+
+        - name: Read the smoke-test result
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf
+            -n {{ kubernetes_smoke_namespace.stdout }} logs net-client
+          register: kubernetes_smoke_result
+          changed_when: false
+
+        - name: Confirm DNS and HTTP across workers
+          ansible.builtin.assert:
+            that:
+              - "'DNS and cross-node HTTP OK' in kubernetes_smoke_result.stdout"
+            success_msg: "{{ kubernetes_smoke_result.stdout }}"
+
+      always:
+        - name: Clean up the temporary test namespace
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf
+            delete namespace {{ kubernetes_smoke_namespace.stdout }} --timeout=120s
+          when:
+            - kubernetes_smoke_namespace is defined
+            - kubernetes_smoke_namespace.stdout | default('') is match('^homelab-smoke-[a-z0-9]+$')
+          changed_when: true

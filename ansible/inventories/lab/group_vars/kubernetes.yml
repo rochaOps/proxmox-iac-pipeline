@@ -1,0 +1,7 @@
+---
+kubernetes_minor: "1.37"
+kubernetes_pod_cidr: "172.30.0.0/16"
+kubernetes_service_cidr: "10.96.0.0/12"
+kubernetes_cri_socket: "unix:///run/containerd/containerd.sock"
+kubernetes_calico_version: "v3.33.1"
+kubernetes_admin_user: ops

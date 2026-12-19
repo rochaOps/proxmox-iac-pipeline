@@ -3,7 +3,7 @@
 [![Terraform CI](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/terraform-ci.yml/badge.svg)](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/terraform-ci.yml)
 [![Ansible CI](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/ansible-ci.yml/badge.svg)](https://github.com/rochaOps/proxmox-iac-pipeline/actions/workflows/ansible-ci.yml)
 
-Public, sanitized companion to a private GitOps pipeline for an on-premises Proxmox VE lab. Terraform defines the VMs, Ansible configures them, and GitHub Actions runs static checks here. The private pipeline plans eligible pull requests and is designed to apply the reviewed plan after a Terraform merge, then run the Ansible baseline. S3 stores Terraform state; GitHub Actions uses AWS OIDC rather than static AWS access keys.
+Public, sanitized companion to a private GitOps pipeline for an on-premises Proxmox VE lab. Terraform defines the VMs, Ansible configures them, and GitHub Actions runs static checks here. The private pipeline plans eligible pull requests, applies the exact reviewed plan after a Terraform merge, and configures a four-node Kubernetes cluster with Ansible. S3 stores Terraform state; GitHub Actions uses AWS OIDC rather than static AWS access keys.
 
 The lab is where I practice for the CKA, Linux administration and Kubernetes, using the same workflow a team would use in production: everything in Git, changes through pull requests, short-lived credentials and no secrets in the repository.
 
@@ -13,6 +13,7 @@ The lab is where I practice for the CKA, Linux administration and Kubernetes, us
 ## Highlights
 
 - **Plan on pull request, apply on merge.** No one runs `terraform apply` by hand: the merge to `main` applies the change and configures the new VMs in the same job.
+- **Kubernetes from scratch.** One control plane (8 GiB) and three workers (6 GiB each), Debian 13, kubeadm, containerd and Calico. The private lab passed a clean teardown and rebuild plus DNS and cross-worker HTTP tests.
 - **Ansible-only merges never touch infrastructure.** A change under `ansible/` runs the playbook alone; `terraform apply` only runs for Terraform changes, whose plan was reviewed in the pull request.
 - **Daily drift check.** A scheduled `terraform plan -detailed-exitcode` fails when Proxmox no longer matches `main`, so a manual change shows up before a merge silently reverts it.
 - **No static cloud credentials.** GitHub OIDC with two IAM roles. The plan role only trusts pull requests opened by the repository owner and can only write the lock file; the apply role only trusts jobs running in the protected `homelab` environment.
@@ -20,7 +21,7 @@ The lab is where I practice for the CKA, Linux administration and Kubernetes, us
 - **Least privilege on Proxmox.** A dedicated `terraform@pve` user, never `root`, with two API tokens: a read-only one for pull request plans and the drift check, and a write one that only jobs in the protected environment receive.
 - **Terraform hands off to Ansible.** The QEMU guest agent reports the VM's interfaces, Terraform picks the address of the VM's own network device by MAC, and the pipeline turns `terraform output` into the Ansible inventory. A VM without an address fails the job instead of being skipped.
 - **Isolated lab network.** OPNsense keeps the lab away from the home network and from the firewall's own GUI, with first-match rules and per-interface sources.
-- **Control plane outside the hypervisor.** Terraform, Ansible and the self-hosted runner live on a separate mini PC, so the tooling that rebuilds Proxmox survives a Proxmox failure.
+- **Automation runner outside the hypervisor.** Terraform, Ansible and the self-hosted runner live on a separate mini PC, so the tooling that rebuilds Proxmox survives a Proxmox failure.
 
 ## Architecture
 
@@ -41,13 +42,19 @@ flowchart LR
     end
 
     subgraph VMS[Lab VMs · VLAN 60]
-        VM[Lab VMs<br/>cloned from template 9000]
+        CP[Kubernetes control plane<br/>8 GiB]
+        W1[Worker 01<br/>6 GiB]
+        W2[Worker 02<br/>6 GiB]
+        W3[Worker 03<br/>6 GiB]
     end
 
     CN -. pulls jobs .-> GH
     CN -. state via OIDC .-> S3[(AWS S3)]
     CN -- API 8006 --> PVE
-    CN -- SSH / Ansible --> VM
+    CN -- SSH / Ansible --> VMS
+    CP --> W1
+    CP --> W2
+    CP --> W3
     PVE --- VMS
     CTRL --- FW
     MGMT --- FW
@@ -81,12 +88,14 @@ flowchart LR
     PLAN --> PVE[Proxmox API]
     APPLY --> PVE
     DRIFT --> PVE
-    ANS -->|SSH| VMS[Lab VMs]
+    ANS -->|SSH| VMS[Four Debian VMs]
+    VMS --> K8S[kubeadm · Calico · CoreDNS]
+    K8S --> TEST[DNS + cross-worker HTTP smoke test]
 ```
 
 1. A pull request that touches `terraform/` runs `terraform-ci` on a GitHub-hosted runner and `terraform-plan` on the control node. Changes under `ansible/` run `ansible-ci`.
 2. The plan job assumes the plan role through OIDC, reads the state from S3 with the read-only Proxmox token and publishes the plan in the job summary for review.
-3. A merge to `main` that touches `terraform/` starts `terraform-apply` in the `homelab` environment. It assumes the apply role, applies the change, builds the inventory from `terraform output -json vm_ipv4` and runs the `baseline` playbook on every VM.
+3. A merge to `main` that touches `terraform/` starts `terraform-apply` in the `homelab` environment. It assumes the apply role, applies the change, builds the inventory from `terraform output -json vm_ipv4` and runs the `baseline` playbook on every VM, imports the Kubernetes playbook and checks cluster health and networking.
 4. A merge that touches `ansible/` starts `ansible-apply`, which refreshes the guest-agent addresses in memory and builds the inventory and runs the playbook, without `terraform apply`.
 5. Every day, `terraform-drift` plans against `main` and fails if the infrastructure has drifted.
 
@@ -97,7 +106,7 @@ flowchart LR
 | [`terraform-apply.yml`](.github/workflows/terraform-apply.yml) | Push to `main` touching `terraform/`, or manual | Self-hosted | `apply` in the `homelab` environment, inventory from outputs, `baseline` playbook |
 | [`ansible-apply.yml`](.github/workflows/ansible-apply.yml) | Push to `main` touching `ansible/`, or manual | Self-hosted | Inventory from a refresh-only plan and `baseline` playbook, without `terraform apply` |
 | [`terraform-drift.yml`](.github/workflows/terraform-drift.yml) | Daily at 06:17 JST, or manual | Self-hosted | `plan -detailed-exitcode`; fails and shows the plan in the job summary when the infrastructure differs from `main` |
-| [`ansible-ci.yml`](.github/workflows/ansible-ci.yml) | Pull request or push to `main` touching `ansible/` | GitHub-hosted | `--syntax-check` and ansible-lint |
+| [`ansible-ci.yml`](.github/workflows/ansible-ci.yml) | Pull request or push to `main` touching `ansible/` | GitHub-hosted | Inventory unit tests, `--syntax-check` and ansible-lint |
 | [`runner-smoke-test.yml`](.github/workflows/runner-smoke-test.yml) | Manual | Self-hosted | Checks tools, access to the Proxmox API and that the firewall GUI stays blocked |
 
 Only the jobs that must reach Proxmox run on the self-hosted runner; static checks stay on GitHub's runners.
@@ -126,7 +135,7 @@ GitHub advises against attaching self-hosted runners to public repositories: a p
 
 **The guest agent is baked into the template image.** The Debian *genericcloud* image ships without `qemu-guest-agent`. Installing it with `virt-customize` before creating the template, instead of through a cloud-init snippet, means the provider never needs SSH access to the Proxmox host. The same step truncates `/etc/machine-id`, so each clone generates its own ID on first boot; with a shared ID, clones can compete for the same DHCP lease.
 
-**DHCP plus guest agent instead of fixed IPs per VM.** VMs take addresses from the lab DHCP and Terraform learns them from the agent, so there is no IP bookkeeping in the code. The trade-off: VMs are recreated and addresses reused, so SSH host keys change for the same IP. Ansible discards `known_hosts`, only in its own config and only because the lab network is isolated.
+**Stable Kubernetes addresses and guest-agent inventory.** Ordinary VMs can use DHCP; the Kubernetes nodes use reserved static addresses derived from an illustrative, configurable lab subnet. The guest agent still supplies inventory addresses by MAC. Recreating VMs changes SSH host keys; Ansible discards `known_hosts` only in its own lab-scoped configuration, a security trade-off limited to this isolated study environment. For desktop SSH, verify the replacement fingerprint before accepting it.
 
 **The address is matched by MAC, and the inventory fails closed.** The agent reports every interface: the loopback, and later things like `docker0` or a CNI bridge. Taking the first non-loopback address depended on interface order, so the module keeps only the addresses of the interface that carries the MAC of the network device it created; the provider returns the agent's MAC and address lists aligned per interface. If a declared VM still has no address, the inventory script exits with an error. Before, the VM was dropped, Ansible matched no hosts and the job finished green without configuring anything.
 
@@ -136,7 +145,7 @@ GitHub advises against attaching self-hosted runners to public repositories: a p
 
 **Apply only through the pipeline.** A local `apply` left the provider's ID-generator lock (`/tmp/terraform-provider-proxmox-id-gen.lock`) owned by the admin user, and the next pipeline run, as `gh-runner`, failed on it. One identity applies, and it is the pipeline.
 
-**Ansible-only merges never run `terraform apply`.** `apply -auto-approve` computes a fresh plan at merge time. When a pull request only changed `ansible/`, nobody had reviewed any plan, so drift accumulated in Proxmox would be reverted without notice. Ansible changes run the playbook alone, using current addresses from a refresh-only plan.
+**Ansible-only merges never run `terraform apply`.** Computing a fresh plan at merge time could apply drift that nobody reviewed. The Terraform path applies the saved plan tied to the exact merged PR/tree; Ansible changes run the playbook alone using a refresh-only plan.
 
 **Drift is reported, not silently corrected.** A daily plan with `-detailed-exitcode` fails when Proxmox differs from `main` and shows the plan in the job summary. A test VM powered off by hand, for example, showed up as `started = false -> true` in the next plan.
 
@@ -164,8 +173,10 @@ GitHub advises against attaching self-hosted runners to public repositories: a p
 ├── ansible/
 │   ├── ansible.cfg               # default inventory, remote user, SSH options
 │   ├── inventories/lab/          # hosts.example.yml; hosts.yml is generated
-│   ├── playbooks/baseline.yml    # waits for SSH and cloud-init, applies the role
+│   ├── playbooks/baseline.yml    # base configuration, imports Kubernetes playbook
+│   ├── playbooks/kubernetes.yml  # kubeadm init/join, CNI and end-to-end smoke test
 │   ├── roles/baseline/           # base packages, timezone, key-only SSH
+│   ├── roles/kubernetes_node/    # containerd and signed Kubernetes packages
 │   └── scripts/inventory_from_tf.py
 └── docs/
     ├── network.md                # addressing, VLANs, firewall rules
@@ -175,7 +186,7 @@ GitHub advises against attaching self-hosted runners to public repositories: a p
 
 ### Terraform module `proxmox-vm`
 
-One VM per call, cloned from template 9000 onto VLAN 60, with a DHCP address and the user and SSH keys set by cloud-init.
+One VM per call, cloned from an example cloud-init template onto an example VLAN, with DHCP or static IPv4, a configurable virtual CPU model and authorized public SSH keys.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -184,6 +195,10 @@ One VM per call, cloned from template 9000 onto VLAN 60, with a DHCP address and
 | `node_name` | `pve` | Proxmox node |
 | `template_id` | `9000` | Source template |
 | `cores` | `2` | vCPUs |
+| `cpu_type` | `qemu64` | Kubernetes nodes use `x86-64-v2-AES` |
+| `ipv4_address` / `ipv4_gateway` | `dhcp` / `null` | Static IPv4 and gateway when needed |
+| `dns_servers` | `[]` | Optional cloud-init DNS resolvers |
+| `inventory_ipv4_cidr` | `10.100.60.0/24` | Filter guest-agent IPv4 to the expected subnet |
 | `memory` | `2048` | Memory in MB |
 | `disk_size` | `10` | Disk in GB, never smaller than the template's |
 | `datastore_id` | `local-lvm` | Storage for the disk and the cloud-init drive |
@@ -201,11 +216,23 @@ Versions are pinned: Terraform `~> 1.17.0` and provider [`bpg/proxmox`](https://
 - Drops `/etc/ssh/sshd_config.d/10-baseline.conf` with `PermitRootLogin no` and `PasswordAuthentication no`; `sshd -t` validates the configuration before the restart handler runs.
 - The playbook waits for SSH and for cloud-init before gathering facts, accepting cloud-init's rc 2 (finished with warnings).
 
+### Kubernetes cluster
+
+| Node | vCPU | RAM | Disk |
+|---|---:|---:|---:|
+| Control plane | 2 | 8 GiB | 30 GB |
+| Worker 01 | 2 | 6 GiB | 30 GB |
+| Worker 02 | 2 | 6 GiB | 30 GB |
+| Worker 03 | 2 | 6 GiB | 30 GB |
+| **Total** | **8** | **26 GiB** | **120 GB** |
+
+The playbook configures signed Deb822 APT sources, checks x86-64-v2 CPU capabilities, aligns containerd's CNI paths with Calico, initializes kubeadm, joins workers and verifies Ready, Calico and CoreDNS. A temporary namespace tests DNS and HTTP through a Service between different workers, then is removed. See the [Kubernetes lab guide](docs/kubernetes-lab.md) for configuration, failures addressed and limitations.
+
 ### Deploy requirements
 
 The Apply job uses the GitHub API to identify the merged, same-repository PR and match its successful Terraform Plan run and exact tree. The PR workflow stores its binary plan for three days as a private Actions artifact. Treat access to repository artifacts as access to sensitive plan data. Terraform Apply requires a successful PR plan for the exact merged Git tree and applies that file. An expired, missing or stale plan requires a fresh PR plan and review. For concurrent merges, update the PR against current main before reviewing its plan.
 
-Mixed pushes run the baseline in Terraform Apply. Ansible-only pushes refresh VM addresses without persisting state. Configure the module input `inventory_ipv4_cidr` for the actual lab subnet before deployment. The example uses `10.100.60.0/24`. Each VM must report exactly one distinct address on its configured interface within that subnet.
+Mixed pushes run the baseline in Terraform Apply. Ansible-only pushes refresh VM addresses without persisting state. Set `LAB_IPV4_CIDR` in the private deployment repository (or `lab_ipv4_cidr` locally). The example uses `10.100.60.0/24`; the root passes it through to the module's inventory filter. Each VM must report exactly one distinct address on its configured interface within that subnet. All four Kubernetes nodes must be present together, or the inventory fails; an intentionally empty lab skips the playbook.
 
 ## Usage
 
@@ -258,7 +285,8 @@ ansible-playbook playbooks/baseline.yml --private-key ~/.ssh/lab_ed25519
 | Actions → Variables | `TF_STATE_BUCKET` | `tf-state-<account_id>` |
 | Actions → Variables | `TF_STATE_KEY` | `homelab/lab/terraform.tfstate` |
 | Actions → Variables | `PROXMOX_VE_ENDPOINT` | `https://<proxmox-host>:8006/` |
-| Actions → Variables | `SSH_PUBLIC_KEYS` | HCL list with the admin and runner keys, e.g. `["ssh-ed25519 AAAA... controlnode-lab", "ssh-ed25519 AAAA... gh-runner"]` |
+| Actions → Variables | `SSH_PUBLIC_KEYS` | JSON list of public keys only, e.g. `["ssh-ed25519 AAAA... admin-example", "ssh-ed25519 AAAA... runner-example", "ssh-ed25519 AAAA... desktop-example"]` |
+| Actions → Variables | `LAB_IPV4_CIDR` | Actual isolated lab subnet; public example: `10.100.60.0/24` |
 | Actions → Variables | `FIREWALL_GUI_URL` | Firewall GUI address the smoke test expects to be blocked |
 | Actions → Variables | `HOMELAB_RUNNER_ENABLED` | `true`, only in the repository the self-hosted runner is registered to |
 | Actions → Secrets | `PROXMOX_VE_PLAN_TOKEN` | `terraform@pve!plan=<secret>`, read-only |
@@ -273,8 +301,8 @@ ansible-playbook playbooks/baseline.yml --private-key ~/.ssh/lab_ed25519
 ## Verified results
 
 - **Public CI**: Terraform format, validation and TFLint; Ansible syntax and lint. The private runner jobs do not deploy from this repository.
-- **Private lab**: a historical Terraform Apply and Ansible baseline passed. A later Terraform Plan returned `No changes`. The smoke test confirmed API reachability and firewall isolation.
-- **Still to verify**: a later Apply stopped because its write credential was missing. The current saved-plan Apply has not yet been demonstrated end to end. See the [validation record](docs/validation.md).
+- **Private lab**: a completely clean teardown (5 destroyed) and rebuild (4 created) succeeded using exact reviewed plans. All four nodes reached Ready, Calico and CoreDNS checks passed, cross-worker DNS/HTTP succeeded, Ansible reported zero failures and desktop SSH was confirmed.
+- **Scope**: these are summarized private deployment observations, not a claim of a live public deployment. Private logs and artifacts are not published. See the [validation record](docs/validation.md).
 
 ## Tech stack
 
@@ -283,12 +311,15 @@ ansible-playbook playbooks/baseline.yml --private-key ~/.ssh/lab_ed25519
 | Hypervisor | Proxmox VE, Debian 13 cloud image with cloud-init and `qemu-guest-agent` |
 | Provisioning | Terraform 1.17.2, provider `bpg/proxmox` 0.122.0 |
 | Configuration | Ansible 12.0.0 (ansible-core 2.19.11), ansible-lint |
+| Kubernetes | kubeadm / kubelet / kubectl v1.37 (v1.37.4 observed), containerd 1.7, Calico v3.33.1, CoreDNS |
 | CI/CD | GitHub Actions, GitHub-hosted and self-hosted runners, TFLint |
 | State and identity | Amazon S3 (native locking), IAM roles via GitHub OIDC |
 | Network | OPNsense, VLANs, Dnsmasq DHCP |
 
 ## Documentation
 
+- [docs/kubernetes-lab.md](docs/kubernetes-lab.md): four-node topology, capacity, deployment, CNI and automated smoke testing.
+- [docs/validation.md](docs/validation.md): sanitized results and scope of public vs. private validation.
 - [docs/network.md](docs/network.md): addressing plan, VLANs, firewall rules and isolation tests.
 - [docs/setup.md](docs/setup.md): build guide for the control node, Proxmox, the Terraform user and token, the cloud-init template and the self-hosted runner.
 - [docs/troubleshooting.md](docs/troubleshooting.md): problems found while building the pipeline, with cause and fix.
@@ -310,7 +341,8 @@ ansible-playbook playbooks/baseline.yml --private-key ~/.ssh/lab_ed25519
 - [x] VM address matched by MAC, and an inventory that fails when a VM has no address
 - [x] Ansible-only path without `terraform apply`, and a daily drift check
 - [x] Read-only Proxmox token for plans and drift; write token limited to the `homelab` environment
-- [ ] Kubernetes nodes for CKA practice
+- [x] Kubernetes cluster for CKA practice: 1 control plane and 3 workers
+- [x] End-to-end clean teardown/rebuild, Ready checks, CoreDNS and cross-worker HTTP verified in private lab
 
 ## Related
 

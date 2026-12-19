@@ -31,7 +31,21 @@ def main() -> int:
         return 1
 
     hosts = {name: {"ansible_host": address} for name, address in sorted(vm_ipv4.items())}
-    inventory = {"all": {"children": {"lab": {"hosts": hosts}}}}
+    control = {"k8s-control-01"}
+    workers = {f"k8s-worker-{i:02d}" for i in range(1, 4)}
+    expected = control | workers
+    present = expected & hosts.keys()
+    if present and present != expected:
+        print("error: incomplete Kubernetes inventory: " + ", ".join(sorted(expected - present)), file=sys.stderr)
+        return 1
+    ordinary = {name: value for name, value in hosts.items() if name not in expected}
+    kubernetes = {
+        "children": {
+            "kube_control_plane": {"hosts": {name: hosts[name] for name in sorted(control & present)}},
+            "kube_workers": {"hosts": {name: hosts[name] for name in sorted(workers & present)}},
+        }
+    }
+    inventory = {"all": {"children": {"lab": {"hosts": ordinary, "children": {"kubernetes": kubernetes}}}}}
     json.dump(inventory, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

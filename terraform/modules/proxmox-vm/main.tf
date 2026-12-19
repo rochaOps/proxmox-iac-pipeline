@@ -13,6 +13,7 @@ resource "proxmox_virtual_environment_vm" "this" {
 
   cpu {
     cores = var.cores
+    type  = var.cpu_type
   }
 
   memory {
@@ -33,9 +34,17 @@ resource "proxmox_virtual_environment_vm" "this" {
   initialization {
     datastore_id = var.datastore_id
 
+    dynamic "dns" {
+      for_each = length(var.dns_servers) > 0 ? [var.dns_servers] : []
+      content {
+        servers = dns.value
+      }
+    }
+
     ip_config {
       ipv4 {
-        address = "dhcp"
+        address = var.ipv4_address
+        gateway = var.ipv4_gateway
       }
     }
 

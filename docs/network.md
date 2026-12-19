@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|
 | Control | OPT4 | `em0` | 10.100.10.0/24 | 10.100.10.1 | DHCP .100–.200; `controlnode` static at .2, outside the pool |
 | Proxmox management | OPT3 | `igb0`, untagged | 10.100.254.0/24 | 10.100.254.1 | No DHCP; `pve` static at .2 |
-| Lab VMs | ProxmoxLan | `igb0`, VLAN 60 | 10.100.60.0/24 | 10.100.60.1 | DHCP .100–.200 |
+| Lab VMs | ProxmoxLan | `igb0`, VLAN 60 | 10.100.60.0/24 | 10.100.60.1 | DHCP .100–.200; example Kubernetes addresses .20–.23 reserved outside DHCP |
 
 - `igb0` is a trunk: management untagged, VMs on VLAN 60. Management stays untagged because the Proxmox installer does not configure VLANs.
 - On Proxmox, the `vmbr0` bridge is *VLAN aware*, and each VM gets `vlan_id = 60` on its network device.
@@ -50,3 +50,7 @@ curl -k -m 5 https://10.100.254.2:8006   # replies: path to Proxmox
 ```
 
 The last two checks also run in the pipeline as the [runner smoke test](../.github/workflows/runner-smoke-test.yml).
+
+## Kubernetes
+
+Use a stable control-plane IP and reserve the worker addresses outside DHCP. The example derives them from the configurable `lab_ipv4_cidr`. Confirm that pod and Service CIDRs do not overlap the VM subnet, management, VPN or home networks. The nodes communicate within the lab network; do not publish the Kubernetes API on the internet. See [Kubernetes lab](kubernetes-lab.md) for details.

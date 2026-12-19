@@ -69,29 +69,51 @@ jobs:
       - name: Terraform validate
         run: terraform validate
 
+      - name: Identify checked-out tree
+        id: tree
+        run: echo "sha=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
       - name: Identify the merged PR and its saved plan
         id: reviewed
         uses: actions/github-script@v8
+        env:
+          REVIEWED_TREE: ${{ steps.tree.outputs.sha }}
         with:
           script: |
             const { owner, repo } = context.repo;
             const args = { owner, repo };
-            const commit = await github.rest.repos.getCommit({ ...args, ref: context.sha });
-            const tree = commit.data.commit.tree.sha;
+            const tree = process.env.REVIEWED_TREE;
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw new Error('Invalid checked-out tree.');
             const prs = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, { ...args, commit_sha: context.sha });
             const pr = prs.find(p => p.merged_at && p.base.ref === 'main' && p.merge_commit_sha === context.sha && p.head.repo?.id === p.base.repo.id);
             if (!pr) throw new Error('No merged same-repository PR matches this commit.');
-            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, { ...args, name: 'reviewed-plan-' + tree });
+            const name = 'reviewed-plan-pr-' + pr.number + '-' + tree;
+            core.info('PR #' + pr.number + ', reviewed head ' + pr.head.sha + ', expected artifact ' + name);
             const workflow = await github.rest.actions.getWorkflow({ ...args, workflow_id: 'terraform-plan.yml' });
-            for (const artifact of artifacts) {
-              if (artifact.expired || artifact.workflow_run?.head_sha !== pr.head.sha) continue;
-              const { data: run } = await github.rest.actions.getWorkflowRun({ ...args, run_id: artifact.workflow_run.id });
-              if (run.workflow_id !== workflow.data.id || run.event !== 'pull_request' || run.conclusion !== 'success' || !run.pull_requests.some(p => p.number === pr.number)) continue;
-              core.setOutput('artifact', String(artifact.id));
-              core.setOutput('run', String(run.id));
-              return;
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              ...args, workflow_id: workflow.data.id, event: 'pull_request', head_sha: pr.head.sha, branch: pr.head.ref
+            });
+            const candidates = runs.filter(run =>
+              run.workflow_id === workflow.data.id && run.event === 'pull_request' &&
+              run.head_sha === pr.head.sha && run.head_branch === pr.head.ref &&
+              run.head_repository?.id === pr.head.repo.id &&
+              (!(run.pull_requests?.length) || run.pull_requests.some(p => p.number === pr.number))
+            ).sort((a, b) => b.id - a.id);
+            core.info('Matching Plan runs: ' + candidates.map(r => r.id + ':' + r.status + '/' + r.conclusion).join(', '));
+            // Do not fall back to an older plan if the latest matching run failed or is in progress.
+            const run = candidates[0];
+            if (!run || run.status !== 'completed' || run.conclusion !== 'success') {
+              throw new Error('No successful latest Plan run for this PR head. Review a fresh PR plan.');
             }
-            throw new Error('No valid saved plan for the merged PR and tree. Review a fresh PR plan.');
+            // Query artifacts within the verified run, not the repository-wide artifact index.
+            // The PR number in the artifact name binds it even if the API omits pull_requests after merge.
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { ...args, run_id: run.id });
+            core.info('Plan run ' + run.id + ' artifacts: ' + artifacts.map(a => a.name + (a.expired ? ' (expired)' : '')).join(', '));
+            const matching = artifacts.filter(a => a.name === name && !a.expired && a.size_in_bytes > 0);
+            if (matching.length !== 1) throw new Error('Expected exactly one unexpired saved plan for this PR and tree.');
+            core.setOutput('artifact', String(matching[0].id));
+            core.setOutput('run', String(run.id));
+            core.info('Selected plan artifact ' + matching[0].id + ' from run ' + run.id);
 
       - name: Download reviewed plan
         uses: actions/download-artifact@v4
@@ -109,18 +131,27 @@ jobs:
           # from main receive.
           PROXMOX_VE_API_TOKEN: ${{ secrets.PROXMOX_VE_APPLY_TOKEN }}
           TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+          TF_VAR_lab_ipv4_cidr: ${{ vars.LAB_IPV4_CIDR }}
         run: |
           : "${PROXMOX_VE_ENDPOINT:?Set GitHub Variable PROXMOX_VE_ENDPOINT}"
           : "${PROXMOX_VE_API_TOKEN:?Set GitHub Secret PROXMOX_VE_APPLY_TOKEN in the homelab environment}"
           : "${TF_VAR_ssh_public_keys:?Set GitHub Variable SSH_PUBLIC_KEYS}"
+          : "${TF_VAR_lab_ipv4_cidr:?Set GitHub Variable LAB_IPV4_CIDR}"
           terraform apply -input=false -no-color -lock-timeout=5m "$RUNNER_TEMP/reviewed-$GITHUB_RUN_ID/tfplan"
 
       - name: Inventory from Terraform outputs
+        id: inventory
         run: |
           terraform output -json vm_ipv4 > "$RUNNER_TEMP/vm_ipv4.json"
           python3 "$GITHUB_WORKSPACE/ansible/scripts/inventory_from_tf.py" "$RUNNER_TEMP/vm_ipv4.json" > "$GITHUB_WORKSPACE/ansible/inventories/lab/hosts.yml"
+          python3 -c 'import json,sys; print("has_hosts=" + str(bool(json.load(open(sys.argv[1], encoding="utf-8")))).lower())' "$RUNNER_TEMP/vm_ipv4.json" >> "$GITHUB_OUTPUT"
+
+      - name: Empty inventory
+        if: steps.inventory.outputs.has_hosts == 'false'
+        run: echo "No VMs in the lab state. Playbook skipped." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Ansible baseline
+        if: steps.inventory.outputs.has_hosts == 'true'
         working-directory: ansible
         env:
           ANSIBLE_FORCE_COLOR: "1"
